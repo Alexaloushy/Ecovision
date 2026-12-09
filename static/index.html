@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Ecovision - Edge Inference</title>
+    <link rel="stylesheet" href="style.css?v=10">
+    <!-- Google Fonts for modern typography -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+</head>
+
+<body>
+    <div class="container">
+        <header>
+            <h1>Ecovision AI</h1>
+            <p>Real-time Object Detection at the Edge</p>
+            <div class="category-legend" aria-label="Active trash categories">
+                <span class="legend-item" style="--cat-color: #eab308;"><span class="legend-dot"></span>Plastic</span>
+                <span class="legend-item" style="--cat-color: #3b82f6;"><span class="legend-dot"></span>Paper</span>
+            </div>
+        </header>
+
+        <main>
+            <div class="mode-toggle">
+                <button id="btn-image-mode" class="active">Image Upload</button>
+                <button id="btn-webcam-mode">Webcam</button>
+            </div>
+
+            <div class="confidence-control">
+                <label for="conf-slider">Paper Threshold (Plastic min 42%): <span id="conf-value">35%</span></label>
+                <input type="range" id="conf-slider" min="15" max="90" value="35" step="1">
+            </div>
+
+            <div class="upload-section" id="drop-zone">
+                <div class="upload-content">
+                    <svg class="upload-icon" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"
+                        stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                            d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+                    </svg>
+                    <p>Drag & drop an image or <span class="highlight">browse</span></p>
+                    <input type="file" id="file-input" accept="image/*" hidden>
+                </div>
+            </div>
+
+            <div class="webcam-section hidden" id="webcam-section">
+                <div class="image-container">
+                    <video id="webcam-video" autoplay playsinline muted></video>
+                    <canvas id="webcam-canvas"></canvas>
+                </div>
+                <div class="webcam-controls">
+                    <button id="btn-start-webcam" class="btn-primary">Start Webcam</button>
+                    <button id="btn-stop-webcam" class="btn-danger hidden">Stop Webcam</button>
+                </div>
+                <div class="predictions-list" id="webcam-predictions-list"></div>
+            </div>
+
+            <div class="results-section hidden" id="results-section">
+                <div class="image-container">
+                    <img id="preview-image" src="" alt="Preview">
+                    <canvas id="bounding-boxes"></canvas>
+                </div>
+
+                <div class="loading hidden" id="loading-spinner">
+                    <div class="spinner"></div>
+                    <p>Analyzing image...</p>
+                </div>
+
+                <div class="predictions-list" id="predictions-list">
+                    <!-- Predictions will be injected here -->
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <script src="script.js?v=10"></script>
+</body>
+
+</html>
