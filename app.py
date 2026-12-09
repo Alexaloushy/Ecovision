@@ -8,7 +8,14 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from ultralytics import YOLO
 from PIL import Image
-from predict import PlasticPaperTracker
+from classes import (
+    CATEGORY_COLORS,
+    UNKNOWN_COLOR,
+    active_from_env,
+    base_conf_from_env,
+    min_conf_from_env,
+)
+from predict import WasteTracker
 
 # Initialize the FastAPI app
 app = FastAPI(title="Ecovision YOLOv8 Edge Inference")
@@ -22,7 +29,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Prefer the 2-class edge-tight tracker weights when available
+# Default weights if ECOVISION_MODEL is not set (first file that exists wins)
 if os.path.exists("yolov8-plastic-paper.pt"):
     DEFAULT_MODEL = "yolov8-plastic-paper.pt"
 elif os.path.exists("yolov8-paper-plastic.pt"):
@@ -35,47 +42,26 @@ else:
     DEFAULT_MODEL = "yolov8-waste.pt"
 
 MODEL_PATH = os.getenv("ECOVISION_MODEL", DEFAULT_MODEL)
-DEFAULT_PAPER_CONF = float(os.getenv("ECOVISION_PAPER_CONF", os.getenv("ECOVISION_CONF", "0.35")))
-DEFAULT_PLASTIC_CONF = float(os.getenv("ECOVISION_PLASTIC_CONF", "0.42"))
+DEFAULT_CONF = base_conf_from_env()
+MIN_CONF = min_conf_from_env()
 MAX_BOX_AREA_RATIO = float(os.getenv("ECOVISION_MAX_BOX_RATIO", "0.80"))
+ACTIVE_CATEGORIES = active_from_env()
+PERSON_GUARD_ENABLED = os.getenv("ECOVISION_PERSON_GUARD", "1").strip().lower() not in {"0", "false", "no"}
 
-# Active categories filter (only Paper and Plastic enabled; other categories disabled)
-_env_cats = os.getenv("ECOVISION_CATEGORIES")
-if _env_cats:
-    ACTIVE_CATEGORIES = {c.strip() for c in _env_cats.split(",") if c.strip()}
-else:
-    ACTIVE_CATEGORIES = {"Paper", "Plastic"}
+# Every model goes through the same tracker; categories come from the model's own class names.
+tracker = WasteTracker(
+    weights_path=MODEL_PATH,
+    base_conf=DEFAULT_CONF,
+    min_conf=MIN_CONF,
+    active_categories=ACTIVE_CATEGORIES,
+    max_area_ratio=MAX_BOX_AREA_RATIO,
+    ema_alpha=0.65,
+    imgsz=640,
+)
+SHOWN_CATEGORIES = [c for c in tracker.model_categories if c in ACTIVE_CATEGORIES]
+print(f"[ecovision] model={MODEL_PATH} model_categories={tracker.model_categories} active={SHOWN_CATEGORIES}")
 
-USING_TRACKER_MODEL = (MODEL_PATH == "yolov8-plastic-paper.pt")
-if USING_TRACKER_MODEL:
-    tracker = PlasticPaperTracker(
-        weights_path=MODEL_PATH,
-        plastic_conf=DEFAULT_PLASTIC_CONF,
-        paper_conf=DEFAULT_PAPER_CONF,
-        max_area_ratio=MAX_BOX_AREA_RATIO,
-        ema_alpha=0.65,
-        imgsz=640,
-    )
-    model = tracker.model
-else:
-    tracker = None
-    model = YOLO(MODEL_PATH)
-
-person_guard = YOLO("yolov8n.pt") if os.path.exists("yolov8n.pt") else None
-
-# Map the model's classes (case-insensitive) to the requested categories
-WASTE_CATEGORIES = {
-    'plastic': 'Plastic',
-    'paper': 'Paper',
-    'cardboard': 'Paper',
-    'glass': 'Glass',
-    'brown-glass': 'Glass',
-    'green-glass': 'Glass',
-    'white-glass': 'Glass',
-    'metal': 'Metal',
-    'organic': 'Organic',
-    'biological': 'Organic',
-}
+person_guard = YOLO("yolov8n.pt") if PERSON_GUARD_ENABLED and os.path.exists("yolov8n.pt") else None
 
 
 def _box_iou(a: list[float], b: list[float]) -> float:
@@ -124,51 +110,22 @@ def _filter_human_plastic_overlaps(
     return filtered
 
 
-def extract_predictions(results, image_size: tuple[int, int] | None = None, guard_results=None):
-    """Extract tight Paper/Plastic bounding boxes while suppressing Human overlaps."""
-    predictions = []
-    human_boxes = []
-    container_boxes = []
-    max_area = None
-    if image_size is not None and MAX_BOX_AREA_RATIO > 0:
-        max_area = image_size[0] * image_size[1] * MAX_BOX_AREA_RATIO
+def apply_person_guard(frame_bgr: np.ndarray, predictions: list[dict]) -> list[dict]:
+    """Drop Plastic boxes sitting on a person (clothing) unless COCO also sees a bottle or cup there."""
+    if person_guard is None or not any(p["category"] == "Plastic" for p in predictions):
+        return predictions
 
-    for result in results:
+    human_boxes: list[list[float]] = []
+    container_boxes: list[list[float]] = []
+    for result in person_guard(frame_bgr, imgsz=320, classes=[0, 39, 41], conf=0.30, verbose=False):
         for box in result.boxes:
-            x1, y1, x2, y2 = box.xyxy[0].tolist()
-            conf = box.conf[0].item()
             cls = int(box.cls[0].item())
-            name = result.names[cls]
-            if name.lower() in {"human", "person"}:
-                if conf >= 0.25:
-                    human_boxes.append([x1, y1, x2, y2])
-                continue
-
-            if max_area is not None and ((x2 - x1) * (y2 - y1)) > max_area:
-                continue
-
-            category = WASTE_CATEGORIES.get(name.lower(), 'Unknown')
-            if category not in ACTIVE_CATEGORIES:
-                continue
-
-            predictions.append({
-                "class": name,
-                "confidence": conf,
-                "bbox": [x1, y1, x2, y2],
-                "category": category
-            })
-
-    if guard_results:
-        for result in guard_results:
-            for box in result.boxes:
-                cls = int(box.cls[0].item())
-                conf = box.conf[0].item()
-                coords = box.xyxy[0].tolist()
-                if cls == 0 and conf >= 0.35:  # COCO person
-                    human_boxes.append(coords)
-                elif cls in {39, 41} and conf >= 0.30:  # COCO bottle or cup
-                    container_boxes.append(coords)
-
+            conf = box.conf[0].item()
+            coords = box.xyxy[0].tolist()
+            if cls == 0 and conf >= 0.35:  # COCO person
+                human_boxes.append(coords)
+            elif cls in {39, 41} and conf >= 0.30:  # COCO bottle or cup
+                container_boxes.append(coords)
     return _filter_human_plastic_overlaps(predictions, human_boxes, container_boxes)
 
 
@@ -178,28 +135,32 @@ def clamp_conf(conf: float) -> float:
 
 
 def detect_frame(image: Image.Image, conf: float, track: bool = False):
-    """Run Paper/Plastic detection (or ByteTrack+EMA tracking)."""
-    paper_conf = clamp_conf(conf)
-    if tracker is not None:
-        frame_bgr = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
-        tracker.paper_conf = paper_conf
-        tracker.plastic_conf = max(DEFAULT_PLASTIC_CONF, paper_conf)
-        predictions = tracker.track_frame(frame_bgr) if track else tracker.predict_image(frame_bgr)
-        return [p for p in predictions if p["category"] in ACTIVE_CATEGORIES]
+    """Run detection (or ByteTrack+EMA tracking) for every active category the model knows."""
+    tracker.base_conf = clamp_conf(conf)
+    frame_bgr = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+    predictions = tracker.track_frame(frame_bgr) if track else tracker.predict_image(frame_bgr)
+    return apply_person_guard(frame_bgr, predictions)
 
-    results = model(
-        image, conf=paper_conf, iou=0.45, agnostic_nms=False, max_det=5, verbose=False
-    )
-    guard_results = None
-    if person_guard is not None and "Plastic" in ACTIVE_CATEGORIES:
-        guard_results = person_guard(
-            image, imgsz=320, classes=[0, 39, 41], conf=0.30, verbose=False
-        )
-    return extract_predictions(results, image.size, guard_results)
+
+@app.get("/api/config")
+async def config():
+    """Categories, colours and thresholds for the frontend, so it never hard-codes classes."""
+    return {
+        "model": os.path.basename(MODEL_PATH),
+        "default_conf": DEFAULT_CONF,
+        "categories": [
+            {
+                "name": cat,
+                "color": CATEGORY_COLORS.get(cat, UNKNOWN_COLOR),
+                "min_conf": MIN_CONF.get(cat),
+            }
+            for cat in SHOWN_CATEGORIES
+        ],
+    }
 
 
 @app.post("/predict")
-async def predict(file: UploadFile = File(...), conf: float = DEFAULT_PAPER_CONF):
+async def predict(file: UploadFile = File(...), conf: float = DEFAULT_CONF):
     try:
         # Read the uploaded image file
         contents = await file.read()
@@ -213,9 +174,8 @@ async def predict(file: UploadFile = File(...), conf: float = DEFAULT_PAPER_CONF
 @app.websocket("/ws/predict")
 async def websocket_predict(websocket: WebSocket):
     await websocket.accept()
-    if tracker is not None:
-        tracker.reset()
-    conf = clamp_conf(websocket.query_params.get("conf", DEFAULT_PAPER_CONF))
+    tracker.reset()
+    conf = clamp_conf(websocket.query_params.get("conf", DEFAULT_CONF))
     try:
         while True:
             message = await websocket.receive()

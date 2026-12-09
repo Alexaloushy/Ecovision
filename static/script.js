@@ -40,16 +40,57 @@ confSlider.addEventListener('input', () => {
     }
 });
 
+// Categories, colours and thresholds come from the server (classes.py via /api/config).
+const UNKNOWN_COLOR = '#94a3b8';
+let categoryColors = {};
+let activeCategoryNames = [];
+
 function getCategoryColor(category) {
-    switch (category) {
-        case 'Plastic': return '#eab308'; // Yellow
-        case 'Paper': return '#3b82f6'; // Blue
-        case 'Glass': return '#06b6d4'; // Cyan
-        case 'Metal': return '#8b5cf6'; // Purple
-        case 'Organic': return '#10b981'; // Green
-        default: return '#94a3b8'; // Gray
+    return categoryColors[category] || UNKNOWN_COLOR;
+}
+
+function noDetectionText() {
+    if (activeCategoryNames.length === 0) return 'No objects detected at current threshold.';
+    if (activeCategoryNames.length === 1) return `No ${activeCategoryNames[0]} detected at current threshold.`;
+    const head = activeCategoryNames.slice(0, -1).join(', ');
+    return `No ${head} or ${activeCategoryNames[activeCategoryNames.length - 1]} detected at current threshold.`;
+}
+
+async function loadConfig() {
+    try {
+        const response = await fetch('/api/config');
+        if (!response.ok) throw new Error(`Server error: ${response.status}`);
+        const cfg = await response.json();
+
+        const legend = document.getElementById('category-legend');
+        legend.innerHTML = '';
+        categoryColors = {};
+        activeCategoryNames = [];
+        cfg.categories.forEach(cat => {
+            categoryColors[cat.name] = cat.color;
+            activeCategoryNames.push(cat.name);
+            const item = document.createElement('span');
+            item.className = 'legend-item';
+            item.style.setProperty('--cat-color', cat.color);
+            item.innerHTML = '<span class="legend-dot"></span>';
+            item.append(cat.name);
+            legend.appendChild(item);
+        });
+
+        const floors = cfg.categories
+            .filter(cat => cat.min_conf !== null && cat.min_conf !== undefined)
+            .map(cat => `${cat.name} min ${Math.round(cat.min_conf * 100)}%`);
+        document.getElementById('conf-floors').textContent = floors.length ? ` (${floors.join(', ')})` : '';
+
+        const pct = Math.round(cfg.default_conf * 100);
+        confSlider.value = pct;
+        confValue.textContent = `${pct}%`;
+    } catch (error) {
+        console.error('Could not load category config:', error);
     }
 }
+
+loadConfig();
 
 // Mode toggling
 btnImageMode.addEventListener('click', () => {
@@ -292,7 +333,7 @@ function renderPredictionBadges(container, predictions, emptyText) {
 function drawWebcamPredictions(predictions) {
     const stablePredictions = smoothWebcamPredictions(predictions);
     webcamCtx.clearRect(0, 0, webcamCanvas.width, webcamCanvas.height);
-    renderPredictionBadges(webcamPredictionsList, stablePredictions, 'No Plastic or Paper detected at current threshold.');
+    renderPredictionBadges(webcamPredictionsList, stablePredictions, noDetectionText());
 
     if (!stablePredictions || stablePredictions.length === 0) return;
     

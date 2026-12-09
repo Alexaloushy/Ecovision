@@ -5,3 +5,4 @@ lap>=0.5.12
 python-multipart
 ultralytics
 python-dotenv
+pyyaml

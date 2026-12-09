@@ -25,12 +25,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--copy-paste", type=float, default=0.15)
     parser.add_argument("--lr0", type=float, default=0.01)
     parser.add_argument("--name", type=str, default="plastic_paper_tight_v2")
-    parser.add_argument("--output-weights", type=Path, default=Path("yolov8-plastic-paper.pt"))
+    parser.add_argument(
+        "--output-weights",
+        type=Path,
+        default=None,
+        help="Where to copy best.pt (default: yolov8-<name>.pt). Existing files are never overwritten.",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    output_weights = args.output_weights or Path(f"yolov8-{args.name.replace('_', '-')}.pt")
+    if output_weights.exists():
+        raise SystemExit(f"{output_weights} already exists; pick a new --name or --output-weights.")
     model = YOLO(args.base_model)
     results = model.train(
         data=args.data,
@@ -57,8 +65,8 @@ def main() -> int:
 
     best_weights = Path(results.save_dir) / "weights" / "best.pt"
     if best_weights.is_file():
-        shutil.copy2(best_weights, args.output_weights)
-        print(f"Saved trained weights to {args.output_weights}")
+        shutil.copy2(best_weights, output_weights)
+        print(f"Saved trained weights to {output_weights}")
     return 0
 
 

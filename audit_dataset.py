@@ -1,4 +1,4 @@
-"""Audit a 2-class (0: plastic, 1: paper) YOLOv8 dataset and export a visual grid."""
+"""Audit a YOLOv8 waste dataset (2-class plastic/paper or the 5-class set) and export a visual grid."""
 
 from __future__ import annotations
 
@@ -8,7 +8,8 @@ from pathlib import Path
 import cv2
 import yaml
 
-EXPECTED_NAMES = {0: "plastic", 1: "paper"}
+from classes import CATEGORIES, CATEGORY_COLORS, UNKNOWN_COLOR, hex_to_bgr
+
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
 
@@ -23,10 +24,13 @@ def load_data_yaml(yaml_path: Path) -> tuple[Path, dict[int, str], dict[str, str
     else:
         raise ValueError(f"Unexpected names structure in {yaml_path}: {raw_names!r}")
 
+    # Class ids must follow classes.CATEGORIES order (0 Plastic, 1 Paper, 2 Glass, ...),
+    # so 2-class and 5-class datasets share ids and weights can be fine-tuned across them.
+    expected = {idx: CATEGORIES[idx].lower() for idx in range(len(names)) if idx < len(CATEGORIES)}
     normalized = {k: v.strip().lower() for k, v in names.items()}
-    if normalized != EXPECTED_NAMES:
+    if normalized != expected or len(names) > len(CATEGORIES):
         raise ValueError(
-            f"data.yaml names must strictly map {EXPECTED_NAMES}, got {names}"
+            f"data.yaml names must follow classes.CATEGORIES order {expected or CATEGORIES}, got {names}"
         )
 
     dataset_root = Path(cfg.get("path", yaml_path.parent))
@@ -131,7 +135,7 @@ def save_visual_grid(
     canvas = cv2.UMat(rows * tile_h, cols * tile_w, cv2.CV_8UC3).get()
     canvas[:] = (18, 24, 38)
 
-    colors = {0: (0, 200, 255), 1: (255, 160, 40)}  # BGR: yellow-orange=plastic, blue=paper
+    colors = {cid: hex_to_bgr(CATEGORY_COLORS.get(CATEGORIES[cid], UNKNOWN_COLOR)) for cid in names}
 
     for idx, (img_path, boxes) in enumerate(chosen):
         r, c = divmod(idx, cols)
@@ -157,7 +161,7 @@ def save_visual_grid(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Audit 2-class plastic/paper YOLOv8 dataset.")
+    parser = argparse.ArgumentParser(description="Audit a YOLOv8 waste dataset (2 or 5 classes).")
     parser.add_argument("--data", type=Path, default=Path("paper_plastic_dataset/data.yaml"))
     parser.add_argument("--grid-out", type=Path, default=Path("dataset_audit_grid.jpg"))
     args = parser.parse_args()
@@ -181,12 +185,13 @@ def main() -> int:
         )
 
         vals = [v for v in st["class_counts"].values() if v > 0]
-        if len(vals) == 2:
+        if len(vals) == len(names):
             ratio = max(vals) / min(vals)
             if ratio > 1.5:
                 print(f"  [FLAG] Class imbalance ratio={ratio:.2f}x (> 1.5x)")
-        elif len(vals) < 2:
-            print("  [FLAG] Missing class instances in split!")
+        else:
+            missing = [names[cid] for cid, cnt in st["class_counts"].items() if cnt == 0]
+            print(f"  [FLAG] Missing class instances in split: {missing}")
             has_errors = True
 
         for key in ("missing_labels", "invalid_class_ids", "out_of_bounds"):

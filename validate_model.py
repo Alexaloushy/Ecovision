@@ -1,4 +1,4 @@
-"""Validate YOLOv8 box precision (mAP50-95), paper baseline parity, and human false positives."""
+"""Validate YOLOv8 box precision (mAP50-95) per class, baseline parity, and human false positives."""
 
 from __future__ import annotations
 
@@ -7,7 +7,8 @@ import shutil
 from pathlib import Path
 import cv2
 from ultralytics import YOLO
-from predict import PlasticPaperTracker
+from classes import DEFAULT_BASE_CONF
+from predict import WasteTracker, parse_min_conf
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
@@ -49,21 +50,21 @@ def print_summary(title: str, summary: dict[str, dict[str, float]]) -> None:
         f"Overall | mAP50={ov['mAP50']:.4f} | mAP50-95={ov['mAP50-95']:.4f} "
         f"| P={ov['P']:.4f} | R={ov['R']:.4f}"
     )
-    for cls_name in ("plastic", "paper"):
-        if cls_name in summary:
-            st = summary[cls_name]
-            print(
-                f"  {cls_name:<8} | P={st['P']:.4f} | R={st['R']:.4f} "
-                f"| mAP50={st['mAP50']:.4f} | mAP50-95={st['mAP50-95']:.4f}"
-            )
+    for cls_name, st in summary.items():
+        if cls_name == "overall":
+            continue
+        print(
+            f"  {cls_name:<8} | P={st['P']:.4f} | R={st['R']:.4f} "
+            f"| mAP50={st['mAP50']:.4f} | mAP50-95={st['mAP50-95']:.4f}"
+        )
 
 
 def check_human_false_positives(
     weights: str,
     human_dir: Path,
     hard_neg_dir: Path,
-    plastic_conf: float,
-    paper_conf: float,
+    base_conf: float,
+    min_conf: dict[str, float],
     imgsz: int,
 ) -> int:
     if not human_dir.exists():
@@ -75,10 +76,10 @@ def check_human_false_positives(
         if existing.is_file():
             existing.unlink()
 
-    tracker = PlasticPaperTracker(
+    tracker = WasteTracker(
         weights_path=weights,
-        plastic_conf=plastic_conf,
-        paper_conf=paper_conf,
+        base_conf=base_conf,
+        min_conf=min_conf,
         imgsz=imgsz,
     )
 
@@ -86,7 +87,8 @@ def check_human_false_positives(
     fp_images = 0
     total_fp_boxes = 0
 
-    print(f"\n=== Human-Only False-Positive Check ({len(images)} images, plastic>={plastic_conf}, paper>={paper_conf}) ===")
+    thresholds = ", ".join(f"{c}>={tracker.threshold(c):.2f}" for c in tracker.model_categories)
+    print(f"\n=== Human-Only False-Positive Check ({len(images)} images, {thresholds}) ===")
     for img_path in images:
         frame = cv2.imread(str(img_path))
         if frame is None:
@@ -117,8 +119,20 @@ def main() -> int:
     parser.add_argument("--human-dir", type=Path, default=Path("human_test"))
     parser.add_argument("--hard-neg-dir", type=Path, default=Path("hard_negatives"))
     parser.add_argument("--imgsz", type=int, default=640)
-    parser.add_argument("--plastic-conf", type=float, default=0.42)
-    parser.add_argument("--paper-conf", type=float, default=0.35)
+    parser.add_argument("--conf", type=float, default=DEFAULT_BASE_CONF, help="Base threshold for all classes.")
+    parser.add_argument(
+        "--min-conf",
+        action="append",
+        default=[],
+        metavar="CATEGORY=VALUE",
+        help="Per-category floor, e.g. --min-conf Plastic=0.42 (repeatable; defaults from classes.py).",
+    )
+    parser.add_argument(
+        "--regression-classes",
+        type=str,
+        default="paper",
+        help="Comma-separated classes checked against --baseline-weights (e.g. paper,plastic).",
+    )
     parser.add_argument("--assert-no-regression", action="store_true")
     args = parser.parse_args()
 
@@ -128,24 +142,26 @@ def main() -> int:
     if args.baseline_weights:
         baseline = evaluate_val(args.baseline_weights, args.data, args.imgsz)
         print_summary(f"Baseline Metrics ({args.baseline_weights})", baseline)
-        cur_p, base_p = current.get("paper", {}), baseline.get("paper", {})
-        if cur_p and base_p:
-            print("\n=== Paper Non-Regression Check ===")
+        for cls_name in (c.strip().lower() for c in args.regression_classes.split(",") if c.strip()):
+            cur, base = current.get(cls_name, {}), baseline.get(cls_name, {})
+            if not (cur and base):
+                print(f"\n(skip {cls_name}: not in both models' results)")
+                continue
+            print(f"\n=== {cls_name.title()} Non-Regression Check ===")
             for k in ("P", "R", "mAP50-95"):
-                diff = cur_p[k] - base_p[k]
-                print(f"  paper {k:<8}: {cur_p[k]:.4f} vs baseline {base_p[k]:.4f} ({diff:+.4f})")
+                diff = cur[k] - base[k]
+                print(f"  {cls_name} {k:<8}: {cur[k]:.4f} vs baseline {base[k]:.4f} ({diff:+.4f})")
             if args.assert_no_regression:
-                assert cur_p["P"] >= base_p["P"], f"Paper Precision dropped: {cur_p['P']} < {base_p['P']}"
-                assert cur_p["R"] >= base_p["R"], f"Paper Recall dropped: {cur_p['R']} < {base_p['R']}"
-                assert cur_p["mAP50-95"] >= base_p["mAP50-95"], f"Paper mAP50-95 dropped: {cur_p['mAP50-95']} < {base_p['mAP50-95']}"
-                print("  PASSED: Paper Precision, Recall, and mAP50-95 did not drop below baseline.")
+                for k in ("P", "R", "mAP50-95"):
+                    assert cur[k] >= base[k], f"{cls_name} {k} dropped: {cur[k]} < {base[k]}"
+                print(f"  PASSED: {cls_name} Precision, Recall, and mAP50-95 did not drop below baseline.")
 
     check_human_false_positives(
         weights=args.weights,
         human_dir=args.human_dir,
         hard_neg_dir=args.hard_neg_dir,
-        plastic_conf=args.plastic_conf,
-        paper_conf=args.paper_conf,
+        base_conf=args.conf,
+        min_conf=parse_min_conf(args.min_conf),
         imgsz=args.imgsz,
     )
     return 0

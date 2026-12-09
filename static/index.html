@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Ecovision - Edge Inference</title>
-    <link rel="stylesheet" href="style.css?v=10">
+    <link rel="stylesheet" href="style.css?v=11">
     <!-- Google Fonts for modern typography -->
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 </head>
@@ -15,10 +15,8 @@
         <header>
             <h1>Ecovision AI</h1>
             <p>Real-time Object Detection at the Edge</p>
-            <div class="category-legend" aria-label="Active trash categories">
-                <span class="legend-item" style="--cat-color: #eab308;"><span class="legend-dot"></span>Plastic</span>
-                <span class="legend-item" style="--cat-color: #3b82f6;"><span class="legend-dot"></span>Paper</span>
-            </div>
+            <!-- Filled from /api/config with the categories the loaded model detects -->
+            <div class="category-legend" id="category-legend" aria-label="Active trash categories"></div>
         </header>
 
         <main>
@@ -28,7 +26,7 @@
             </div>
 
             <div class="confidence-control">
-                <label for="conf-slider">Paper Threshold (Plastic min 42%): <span id="conf-value">35%</span></label>
+                <label for="conf-slider">Confidence threshold<span id="conf-floors"></span>: <span id="conf-value">35%</span></label>
                 <input type="range" id="conf-slider" min="15" max="90" value="35" step="1">
             </div>
 
@@ -74,7 +72,7 @@
         </main>
     </div>
 
-    <script src="script.js?v=10"></script>
+    <script src="script.js?v=11"></script>
 </body>
 
 </html>
