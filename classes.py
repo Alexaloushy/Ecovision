@@ -44,6 +44,19 @@ DEFAULT_MIN_CONF: dict[str, float] = {"Plastic": 0.42}
 
 DEFAULT_ACTIVE = ["Paper", "Plastic"]
 
+# Person guard (COCO yolov8n): drops Plastic boxes that sit on a person, unless a bottle/cup is there.
+GUARD_WEIGHTS = "yolov8n.pt"
+GUARD_IMGSZ = 320
+GUARD_CATEGORIES = {"Plastic"}       # categories the guard is allowed to remove
+GUARD_PERSON_CONF = 0.35             # COCO person (class 0)
+GUARD_CONTAINER_CONF = 0.30          # COCO bottle (39) or cup (41)
+GUARD_CONTAINER_IOU = 0.25           # box this close to a bottle/cup is kept
+GUARD_PERSON_IOU = 0.20              # any of these three means "on a person"
+GUARD_PERSON_INSIDE = 0.45           # fraction of the box inside the person box
+                                     # (third test: box centre inside the person box)
+GUARD_SAME_OBJECT_IOU = 0.70         # a "person" box this close to the Plastic box is the same object
+                                     # (yolov8n at 320 calls close-up bottles "person"), so ignore it
+
 
 def to_category(class_name: str) -> str | None:
     """Map a raw model class name to one of CATEGORIES, or None if it is not a waste class."""

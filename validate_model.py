@@ -7,8 +7,8 @@ import shutil
 from pathlib import Path
 import cv2
 from ultralytics import YOLO
-from classes import DEFAULT_BASE_CONF
-from predict import WasteTracker, parse_min_conf
+from classes import DEFAULT_BASE_CONF, GUARD_WEIGHTS
+from predict import PersonGuard, WasteTracker, parse_min_conf
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
@@ -66,7 +66,14 @@ def check_human_false_positives(
     base_conf: float,
     min_conf: dict[str, float],
     imgsz: int,
+    use_guard: bool = True,
 ) -> int:
+    """Count detections on human-only images, both from the raw model and as the server shows them.
+
+    "model" = the waste model alone (what training must fix; these images become hard negatives).
+    "server" = after the person guard, i.e. what /predict and the webcam actually return.
+    Returns the number of images where the server would still show a detection.
+    """
     if not human_dir.exists():
         print(f"\nHuman test directory not found: {human_dir}")
         return 0
@@ -82,33 +89,51 @@ def check_human_false_positives(
         min_conf=min_conf,
         imgsz=imgsz,
     )
+    guard = PersonGuard() if use_guard and Path(GUARD_WEIGHTS).exists() else None
+    if use_guard and guard is None:
+        print(f"\n(person guard skipped: {GUARD_WEIGHTS} not found)")
 
     images = sorted(p for p in human_dir.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
-    fp_images = 0
-    total_fp_boxes = 0
+    model_imgs = model_boxes = server_imgs = server_boxes = removed_boxes = 0
 
     thresholds = ", ".join(f"{c}>={tracker.threshold(c):.2f}" for c in tracker.model_categories)
-    print(f"\n=== Human-Only False-Positive Check ({len(images)} images, {thresholds}) ===")
+    guard_note = "person guard on" if guard is not None else "person guard OFF"
+    print(f"\n=== Human-Only False-Positive Check ({len(images)} images, {thresholds}, {guard_note}) ===")
     for img_path in images:
         frame = cv2.imread(str(img_path))
         if frame is None:
             continue
-        dets = tracker.predict_image(frame)
-        if dets:
-            fp_images += 1
-            total_fp_boxes += len(dets)
-            dest_img = hard_neg_dir / img_path.name
-            dest_lbl = dest_img.with_suffix(".txt")
-            shutil.copy2(img_path, dest_img)
-            dest_lbl.write_text("", encoding="utf-8")
-            summary = [(d["class"], round(d["confidence"], 3)) for d in dets]
-            print(f"  [FP] {img_path.name}: {summary} -> saved to {dest_img}")
+        raw = tracker.predict_image(frame)
+        if not raw:
+            continue
+        shown = guard.filter(frame, raw) if guard is not None else raw
 
-    print(
-        f"Human false positives: {fp_images}/{len(images)} images ({total_fp_boxes} boxes). "
-        f"Saved hard negatives to: {hard_neg_dir}"
-    )
-    return fp_images
+        model_imgs += 1
+        model_boxes += len(raw)
+        removed_boxes += len(raw) - len(shown)
+        if shown:
+            server_imgs += 1
+            server_boxes += len(shown)
+
+        dest_img = hard_neg_dir / img_path.name
+        shutil.copy2(img_path, dest_img)
+        dest_img.with_suffix(".txt").write_text("", encoding="utf-8")
+
+        kept_ids = {id(d) for d in shown}
+        summary = [
+            (d["category"], round(d["confidence"], 3), "shown" if id(d) in kept_ids else "removed by guard")
+            for d in raw
+        ]
+        tag = "FP" if shown else "FP-guarded"
+        print(f"  [{tag}] {img_path.name}: {summary}")
+
+    n = len(images)
+    print(f"Model alone:        {model_imgs}/{n} images with a detection ({model_boxes} boxes)")
+    if guard is not None:
+        print(f"Server (guarded):   {server_imgs}/{n} images with a detection ({server_boxes} boxes); "
+              f"guard removed {removed_boxes} boxes")
+    print(f"Saved {model_imgs} hard negatives (model-alone FPs, empty labels) to: {hard_neg_dir}")
+    return server_imgs
 
 
 def main() -> int:
@@ -134,6 +159,11 @@ def main() -> int:
         help="Comma-separated classes checked against --baseline-weights (e.g. paper,plastic).",
     )
     parser.add_argument("--assert-no-regression", action="store_true")
+    parser.add_argument(
+        "--no-person-guard",
+        action="store_true",
+        help="Report the human check without the server's person guard.",
+    )
     args = parser.parse_args()
 
     current = evaluate_val(args.weights, args.data, args.imgsz)
@@ -163,6 +193,7 @@ def main() -> int:
         base_conf=args.conf,
         min_conf=parse_min_conf(args.min_conf),
         imgsz=args.imgsz,
+        use_guard=not args.no_person_guard,
     )
     return 0
 

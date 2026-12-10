@@ -17,6 +17,15 @@ from classes import (
     CATEGORY_COLORS,
     DEFAULT_BASE_CONF,
     DEFAULT_MIN_CONF,
+    GUARD_CATEGORIES,
+    GUARD_CONTAINER_CONF,
+    GUARD_CONTAINER_IOU,
+    GUARD_IMGSZ,
+    GUARD_PERSON_CONF,
+    GUARD_PERSON_INSIDE,
+    GUARD_PERSON_IOU,
+    GUARD_SAME_OBJECT_IOU,
+    GUARD_WEIGHTS,
     UNKNOWN_COLOR,
     hex_to_bgr,
     to_category,
@@ -181,6 +190,79 @@ class WasteTracker:
 
 # Backwards-compatible name used by older scripts.
 PlasticPaperTracker = WasteTracker
+
+
+def _box_iou(a: list[float], b: list[float]) -> float:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    return inter / max(1e-6, area_a + area_b - inter)
+
+
+def _box_intersection_over_box(a: list[float], b: list[float]) -> float:
+    """Fraction of box a that lies inside box b."""
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    area_a = max(1e-6, (a[2] - a[0]) * (a[3] - a[1]))
+    return inter / area_a
+
+
+class PersonGuard:
+    """Drop Plastic boxes sitting on a person (clothing) unless COCO also sees a bottle or cup there.
+
+    Shared by the server and validate_model.py so both measure the same output.
+    """
+
+    def __init__(self, weights_path: str = GUARD_WEIGHTS) -> None:
+        self.model = YOLO(weights_path)
+
+    def _on_person(self, bx: list[float], humans: list[list[float]]) -> bool:
+        cx, cy = (bx[0] + bx[2]) / 2.0, (bx[1] + bx[3]) / 2.0
+        for hb in humans:
+            iou = _box_iou(bx, hb)
+            if iou >= GUARD_SAME_OBJECT_IOU:
+                continue  # the "person" is this same object, e.g. a close-up bottle misread by COCO
+            if (
+                iou >= GUARD_PERSON_IOU
+                or _box_intersection_over_box(bx, hb) >= GUARD_PERSON_INSIDE
+                or (hb[0] <= cx <= hb[2] and hb[1] <= cy <= hb[3])
+            ):
+                return True
+        return False
+
+    def filter(self, frame_bgr: np.ndarray, predictions: list[dict]) -> list[dict]:
+        if not any(p["category"] in GUARD_CATEGORIES for p in predictions):
+            return predictions
+
+        humans: list[list[float]] = []
+        containers: list[list[float]] = []
+        min_conf = min(GUARD_PERSON_CONF, GUARD_CONTAINER_CONF)
+        for result in self.model(frame_bgr, imgsz=GUARD_IMGSZ, classes=[0, 39, 41], conf=min_conf, verbose=False):
+            for box in result.boxes:
+                cls = int(box.cls[0].item())
+                conf = box.conf[0].item()
+                coords = box.xyxy[0].tolist()
+                if cls == 0 and conf >= GUARD_PERSON_CONF:
+                    humans.append(coords)
+                elif cls in {39, 41} and conf >= GUARD_CONTAINER_CONF:
+                    containers.append(coords)
+        if not humans:
+            return predictions
+
+        kept = []
+        for pred in predictions:
+            bx = pred["bbox"]
+            if (
+                pred["category"] in GUARD_CATEGORIES
+                and not any(_box_iou(bx, cb) >= GUARD_CONTAINER_IOU for cb in containers)
+                and self._on_person(bx, humans)
+            ):
+                continue
+            kept.append(pred)
+        return kept
 
 
 def draw_detections(frame: np.ndarray, detections: list[dict]) -> np.ndarray:
