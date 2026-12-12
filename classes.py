@@ -35,6 +35,7 @@ CLASS_ALIASES: dict[str, str] = {
     "metal": "Metal",
     "organic": "Organic",
     "biological": "Organic",
+    "biodegradable": "Organic",
 }
 
 # Confidence handling: the UI slider sets one base threshold for every class, and a category listed

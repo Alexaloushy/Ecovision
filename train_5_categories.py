@@ -28,7 +28,7 @@ import zipfile
 from pathlib import Path
 import yaml
 
-from classes import CATEGORIES
+from classes import CATEGORIES, to_category
 
 CATEGORY_TO_ID = {name: idx for idx, name in enumerate(CATEGORIES)}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -65,13 +65,23 @@ def infer_split(image_path: Path, rng: random.Random, val_split: float) -> str:
     return "val" if rng.random() < val_split else "train"
 
 
-def convert_label_lines(label_path: Path, class_id: int) -> list[str]:
-    """Remap YOLO label lines (box or polygon) to the target class_id."""
+def convert_label_lines(label_path: Path, class_id: int | dict[int, int]) -> list[str]:
+    """Remap YOLO label lines (box or polygon) to class_id.
+
+    class_id is either one id for every box, or a {source id: target id} map; boxes whose source id
+    is not in the map are dropped.
+    """
     remapped = []
     for raw_line in label_path.read_text(encoding="utf-8").splitlines():
         parts = raw_line.strip().split()
         if len(parts) < 5:
             continue
+        if isinstance(class_id, dict):
+            target = class_id.get(int(float(parts[0])))
+            if target is None:
+                continue
+        else:
+            target = class_id
 
         coords = [float(v) for v in parts[1:]]
         if len(coords) == 4:
@@ -91,7 +101,7 @@ def convert_label_lines(label_path: Path, class_id: int) -> list[str]:
 
         if w <= 0.0 or h <= 0.0:
             continue
-        remapped.append(f"{class_id} {cx:.6f} {cy:.6f} {w:.6f} {h:.6f}")
+        remapped.append(f"{target} {cx:.6f} {cy:.6f} {w:.6f} {h:.6f}")
     return remapped
 
 
@@ -172,12 +182,52 @@ def collect_category_samples(
     return samples, stats
 
 
+def collect_extra_samples(dataset_root: Path) -> tuple[list[dict], dict]:
+    """Collect a labelled YOLO dataset (data.yaml + names), mapping its class names to CATEGORIES.
+
+    Unlike the <Category>/ folders, every box keeps its own class: names go through
+    classes.to_category (e.g. cardboard -> Paper, biodegradable -> Organic) and unmapped classes are
+    dropped. Its train split stays train; its val/valid/test splits all go to val.
+    """
+    meta = yaml.safe_load((dataset_root / "data.yaml").read_text(encoding="utf-8"))
+    names = meta["names"]
+    names = dict(enumerate(names)) if isinstance(names, list) else {int(k): v for k, v in names.items()}
+    id_map = {}
+    for src_id, name in names.items():
+        cat = to_category(str(name))
+        if cat is not None:
+            id_map[src_id] = CATEGORY_TO_ID[cat]
+    dropped = sorted(n for i, n in names.items() if i not in id_map)
+    mapping = {names[i]: CATEGORIES[t] for i, t in id_map.items()}
+    stats = {"train": 0, "val": 0, "boxes": {c: 0 for c in CATEGORIES}, "mapping": mapping, "dropped": dropped}
+
+    slug = dataset_root.name.lower().replace(" ", "-")
+    samples: list[dict] = []
+    for key in ("train", "val", "test"):
+        rel = meta.get(key)
+        if not rel:
+            continue
+        split = "train" if key == "train" else "val"
+        img_dir = Path(rel) if Path(rel).is_absolute() else dataset_root / rel
+        for path in sorted(img_dir.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
+                continue
+            label_path = find_label_file(path)
+            lines = convert_label_lines(label_path, id_map) if label_path else []
+            samples.append({"image": path, "labels": lines, "split": split, "category": slug})
+            stats[split] += 1
+            for line in lines:
+                stats["boxes"][CATEGORIES[int(line.split()[0])]] += 1
+    return samples, stats
+
+
 def build_merged_dataset(
     source_root: Path,
     output_root: Path,
     val_split: float = 0.2,
     skip_unlabeled: bool = False,
     seed: int = 42,
+    extra: list[Path] | None = None,
 ) -> tuple[Path, dict[str, dict]]:
     """Build a clean YOLOv8 dataset directory and return (data_yaml_path, stats)."""
     rng = random.Random(seed)
@@ -197,6 +247,10 @@ def build_merged_dataset(
             )
             all_samples.extend(samples)
             summary[category] = stats
+        for dataset_root in extra or []:
+            samples, stats = collect_extra_samples(dataset_root)
+            all_samples.extend(samples)
+            summary[f"extra:{dataset_root}"] = stats
 
         for sub in ("images", "labels"):
             sub_dir = output_root / sub
@@ -262,6 +316,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--val-split", type=float, default=0.2)
     parser.add_argument("--name", type=str, default="waste_5cat")
+    parser.add_argument(
+        "--extra",
+        type=Path,
+        action="append",
+        default=[],
+        help="Labelled YOLO dataset folder (with data.yaml) to add; its class names map via classes.py. Repeatable.",
+    )
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--skip-unlabeled", action="store_true")
     parser.add_argument("--allow-partial", action="store_true")
@@ -289,6 +350,7 @@ def main() -> int:
         output_root=args.output,
         val_split=args.val_split,
         skip_unlabeled=args.skip_unlabeled,
+        extra=args.extra,
     )
 
     print("\n=== 5-Category Dataset Summary ===")
@@ -305,6 +367,19 @@ def main() -> int:
             f"  {category:<8} | train: {st['train']:4d} | val: {st['val']:4d} "
             f"| boxes: {st['boxes']:5d} | unlabeled_fallback: {st['unlabeled_fallback']}"
         )
+
+    totals = {c: summary[c]["boxes"] for c in CATEGORIES}
+    for key, st in summary.items():
+        if not key.startswith("extra:"):
+            continue
+        dropped = f" | dropped: {', '.join(st['dropped'])}" if st["dropped"] else ""
+        print(f"\n  {key[6:]}\n    train: {st['train']} | val: {st['val']} | map: {st['mapping']}{dropped}")
+        print("    boxes: " + ", ".join(f"{c} {n}" for c, n in st["boxes"].items()))
+        for c, n in st["boxes"].items():
+            totals[c] += n
+            if n and c in missing:
+                missing.remove(c)
+    print("\n  Total boxes: " + ", ".join(f"{c} {n}" for c, n in totals.items()))
 
     if used_fallback:
         print(
